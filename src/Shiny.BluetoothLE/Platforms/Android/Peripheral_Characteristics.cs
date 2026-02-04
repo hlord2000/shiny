@@ -76,6 +76,7 @@ public partial class Peripheral
                     {
                         this.logger.LogDebug($"Hooking Characteristic Notification: {serviceUuid} / {characteristicUuid}");
                         BluetoothGattCharacteristic? characteristic = null;
+                        IDisposable? notifySub = null;
 
                         var sub = this.WhenConnected()
                             .Select(_ =>
@@ -96,6 +97,17 @@ public partial class Peripheral
                                 if (!this.Gatt!.SetCharacteristicNotification(ch, true))
                                     throw new BleException("Failed to set characteristic notification value");
 
+                                // FIX for shinyorg/shiny#1542: Subscribe to notifySubj BEFORE the CCCD
+                                // write so that notifications arriving between WriteDescriptor and the
+                                // outer .Switch() are not lost.  Subject does not buffer, so any
+                                // OnCharacteristicChanged that fires before the downstream subscription
+                                // would be silently dropped.
+                                notifySub?.Dispose();
+                                notifySub = this.notifySubj
+                                    .Where(x => x.Equals(ch))
+                                    .Select(x => this.ToResult(x, BleCharacteristicEvent.Notification))
+                                    .Subscribe(ob.OnNext, ob.OnError);
+
                                 var notifyBytes = this.GetNotifyDescriptorBytes(ch, useIndicationsIfAvailable);
                                 var nativeDescriptor = ch.GetDescriptor(Utils.ToUuidType(NotifyDescriptorUuid));
                                 if (nativeDescriptor == null)
@@ -111,18 +123,14 @@ public partial class Peripheral
                                 return ch;
                             }))
                             .Switch()
-                            .Select(ch => this.notifySubj
-                                .Where(x => x.Equals(ch))
-                                .Select(x => this.ToResult(x, BleCharacteristicEvent.Notification))
-                            )
-                            .Switch()
                             .Subscribe(
-                                ob.OnNext,
+                                _ => { }, // notifications already forwarded via notifySub above
                                 ob.OnError
                             );
 
                         return () =>
                         {
+                            notifySub?.Dispose();
                             if (characteristic != null)
                                 this.TryNotificationCleanup(characteristic, serviceUuid, characteristicUuid);
 
