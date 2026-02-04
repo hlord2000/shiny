@@ -54,84 +54,89 @@ public partial class Peripheral
 
 
     Subject<BleCharacteristicInfo>? charSubSubj;
+    readonly object notifierLock = new();
     Dictionary<string, IObservable<BleCharacteristicResult>>? notifiers;
     public IObservable<BleCharacteristicResult> NotifyCharacteristic(string serviceUuid, string characteristicUuid, bool useIndicationsIfAvailable = true)
     {
         this.AssertConnection();
 
-        this.notifiers ??= new();
         this.notifySubj ??= new();
         this.charSubSubj ??= new();
 
         var key = $"{serviceUuid}-{characteristicUuid}";
 
-        if (!this.notifiers.ContainsKey(key))
+        lock (this.notifierLock)
         {
-            var obs = Observable
-                .Create<BleCharacteristicResult>(ob =>
-                {
-                    this.logger.LogDebug($"Hooking Characteristic Notification: {serviceUuid} / {characteristicUuid}");
-                    BluetoothGattCharacteristic? characteristic = null;
+            this.notifiers ??= new();
 
-                    var sub = this.WhenConnected()
-                        .Select(_ =>
-                        {
-                            this.logger.LogDebug($"Connection Detected - Attempting to hook characteristic: {serviceUuid} / {characteristicUuid}");
-                            return this.GetNativeCharacteristic(serviceUuid, characteristicUuid);
-                        })
-                        .Switch()
-                        .Select(ch => this.operations.QueueToObservable(async ct =>
-                        {
-                            characteristic = ch;
-
-                            this.FromNative(ch).AssertNotify();
-                            this.logger.LogDebug("Char InstanceID: " + ch.InstanceId);
-
-                            this.logger.HookedCharacteristic(serviceUuid, characteristicUuid, "Subscribing");
-
-                            if (!this.Gatt!.SetCharacteristicNotification(ch, true))
-                                throw new BleException("Failed to set characteristic notification value");
-
-                            var notifyBytes = this.GetNotifyDescriptorBytes(ch, useIndicationsIfAvailable);
-                            var nativeDescriptor = ch.GetDescriptor(Utils.ToUuidType(NotifyDescriptorUuid));
-                            if (nativeDescriptor == null)
-                                throw new BleException("Characteristic notification descriptor not found");
-
-                            ct.ThrowIfCancellationRequested();
-                            await this.WriteDescriptor(nativeDescriptor, notifyBytes, ct).ConfigureAwait(false);
-                            this.logger.HookedCharacteristic(serviceUuid, characteristicUuid, "Subscribed");
-
-                            this.AddNotify(ch);
-                            this.charSubSubj.OnNext(this.FromNative(ch));
-
-                            return ch;
-                        }))
-                        .Switch()
-                        .Select(ch => this.notifySubj
-                            .Where(x => x.Equals(ch))
-                            .Select(x => this.ToResult(x, BleCharacteristicEvent.Notification))
-                        )
-                        .Switch()
-                        .Subscribe(
-                            ob.OnNext,
-                            ob.OnError
-                        );
-
-                    return () =>
+            if (!this.notifiers.ContainsKey(key))
+            {
+                var obs = Observable
+                    .Create<BleCharacteristicResult>(ob =>
                     {
-                        if (characteristic != null)
-                            this.TryNotificationCleanup(characteristic, serviceUuid, characteristicUuid);
+                        this.logger.LogDebug($"Hooking Characteristic Notification: {serviceUuid} / {characteristicUuid}");
+                        BluetoothGattCharacteristic? characteristic = null;
 
-                        sub?.Dispose();
-                    };
-                })
-                .Publish()
-                .RefCount();
+                        var sub = this.WhenConnected()
+                            .Select(_ =>
+                            {
+                                this.logger.LogDebug($"Connection Detected - Attempting to hook characteristic: {serviceUuid} / {characteristicUuid}");
+                                return this.GetNativeCharacteristic(serviceUuid, characteristicUuid);
+                            })
+                            .Switch()
+                            .Select(ch => this.operations.QueueToObservable(async ct =>
+                            {
+                                characteristic = ch;
 
-            this.notifiers.Add(key, obs);
+                                this.FromNative(ch).AssertNotify();
+                                this.logger.LogDebug("Char InstanceID: " + ch.InstanceId);
+
+                                this.logger.HookedCharacteristic(serviceUuid, characteristicUuid, "Subscribing");
+
+                                if (!this.Gatt!.SetCharacteristicNotification(ch, true))
+                                    throw new BleException("Failed to set characteristic notification value");
+
+                                var notifyBytes = this.GetNotifyDescriptorBytes(ch, useIndicationsIfAvailable);
+                                var nativeDescriptor = ch.GetDescriptor(Utils.ToUuidType(NotifyDescriptorUuid));
+                                if (nativeDescriptor == null)
+                                    throw new BleException("Characteristic notification descriptor not found");
+
+                                ct.ThrowIfCancellationRequested();
+                                await this.WriteDescriptor(nativeDescriptor, notifyBytes, ct).ConfigureAwait(false);
+                                this.logger.HookedCharacteristic(serviceUuid, characteristicUuid, "Subscribed");
+
+                                this.AddNotify(ch);
+                                this.charSubSubj.OnNext(this.FromNative(ch));
+
+                                return ch;
+                            }))
+                            .Switch()
+                            .Select(ch => this.notifySubj
+                                .Where(x => x.Equals(ch))
+                                .Select(x => this.ToResult(x, BleCharacteristicEvent.Notification))
+                            )
+                            .Switch()
+                            .Subscribe(
+                                ob.OnNext,
+                                ob.OnError
+                            );
+
+                        return () =>
+                        {
+                            if (characteristic != null)
+                                this.TryNotificationCleanup(characteristic, serviceUuid, characteristicUuid);
+
+                            sub?.Dispose();
+                        };
+                    })
+                    .Publish()
+                    .RefCount();
+
+                this.notifiers.Add(key, obs);
+            }
+
+            return this.notifiers[key];
         }
-
-        return this.notifiers[key];
     }
 
 
